@@ -6420,10 +6420,14 @@ class TrackListWidget(QListWidget):
         if width < 80 or rect.height() < 60:
             painter.end()
             return
-        title_font = QFont(self.font())
+        # Gezeichnet wird auf dem Viewport: QPainter ergänzt nicht ausdrücklich gesetzte Eigenschaften aus
+        # dessen Schrift, die nach einem Skinwechsel (Qt 6.5) noch die des vorigen Skins sein kann.
+        base_font = QFont(self.font())
+        base_font.setFamilies(base_font.families() or [base_font.family()])
+        title_font = QFont(base_font)
         title_font.setPixelSize(15)
         title_font.setWeight(QFont.Weight.Bold)
-        hint_font = QFont(self.font())
+        hint_font = QFont(base_font)
         hint_font.setPixelSize(12)
         flags = Qt.AlignmentFlag.AlignHCenter.value | Qt.AlignmentFlag.AlignTop.value | Qt.TextFlag.TextWordWrap.value
         title_h = QFontMetrics(title_font).boundingRect(0, 0, width, 1000, flags, self._empty_title).height()

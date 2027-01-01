@@ -9,7 +9,7 @@ import types
 
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, Qt
-from PyQt6.QtGui import QFontInfo, QImage, QKeyEvent, QPalette
+from PyQt6.QtGui import QFont, QFontInfo, QImage, QKeyEvent, QPalette
 from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QScrollArea
 
@@ -595,6 +595,29 @@ def test_live_switch_looks_exactly_like_a_fresh_start(yp, qapp, frozen_clock, lo
             if count:
                 problems.append((skin_id, page, count))
     assert problems == []
+
+
+def test_empty_state_text_ignores_a_stale_viewport_font(yp, qapp, monkeypatch):
+    """Fund aus CI (Qt 6.5): nach dem Wechsel weg von einem Skin mit eigener Schrift behielt der Viewport
+    der Listen die alte Schrift, und QPainter ergänzte daraus die Schriftfamilie des Leerzustands."""
+    families = []
+
+    class RecordingPainter(yp.QPainter):
+        def drawText(self, *args):
+            families.append(self.font().family())
+            return super().drawText(*args)
+
+    monkeypatch.setattr(yp, "QPainter", RecordingPainter)
+    lw = yp.TrackListWidget()
+    try:
+        lw.set_empty_state("note", "Noch nichts hier", "Ein Hinweis")
+        lw.resize(480, 320)
+        lw.viewport().setFont(QFont("JetBrains Mono"))
+        lw.grab()
+        assert families
+        assert set(families) == {lw.font().family()}
+    finally:
+        lw.deleteLater()
 
 
 def test_pixel_comparison_detects_leftovers(yp, qapp, frozen_clock):
