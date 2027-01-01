@@ -5,6 +5,7 @@ werden nur bis zu dem Punkt ausgeführt, an dem eine Anfrage abgelehnt wird.
 """
 import io
 import json
+import logging
 import os
 import struct
 import threading
@@ -485,6 +486,11 @@ class FakeYDL:
             os.replace(target + ".part", target)
         return 0
 
+    def extract_info(self, url, download=True):
+        # Nur die Abfrage der Stream-Adresse eines Livestreams (nie ein Download)
+        assert download is False
+        return dict(type(self).info)
+
 
 @pytest.fixture
 def ydl(yp, monkeypatch, audio_dir):
@@ -586,14 +592,97 @@ class _CancelOnHook:
         return self.calls > 1
 
 
-def test_foreground_worker_reports_german_reason(yp, qapp, ydl, audio_dir):
-    ydl.info = {"is_live": True}
-    worker = yp.AudioDownloadWorker({"id": VID, "title": "Radio"})
-    errors, ready = [], []
-    worker.error.connect(errors.append)
-    worker.ready.connect(lambda *a: ready.append(a))
+LIVE_URL = ("https://manifest.googlevideo.com/api/manifest/hls_playlist/expire/1/ip/203.0.113.7"
+            f"/id/{VID}.1/itag/234/sig/SECRETSIG/playlist/index.m3u8")
+LIVE_INFO = {"id": VID, "is_live": True, "live_status": "is_live", "protocol": "m3u8_native",
+             "format_id": "234", "url": LIVE_URL}
+
+
+def _run_worker(yp, track, live_only=False):
+    worker = yp.AudioDownloadWorker(track, live_only=live_only)
+    got = {"error": [], "ready": [], "live": []}
+    worker.error.connect(got["error"].append)
+    worker.ready.connect(lambda *a: got["ready"].append(a))
+    worker.live.connect(lambda *a: got["live"].append(a))
     worker.run()
-    assert errors == ["Livestreams können nicht abgespielt werden"] and ready == []
+    return worker, got
+
+
+def test_livestream_is_streamed_not_downloaded(yp, qapp, ydl, audio_dir):
+    """Ein laufender Livestream wird nie heruntergeladen: der Worker liefert die HLS-Adresse."""
+    ydl.info = dict(LIVE_INFO)
+    _, got = _run_worker(yp, {"id": VID, "title": "Radio"})
+    assert got["error"] == [] and got["ready"] == []
+    assert got["live"] == [({"id": VID, "title": "Radio"}, LIVE_URL)]
+    assert list(audio_dir.iterdir()) == []
+    assert not yp.is_download_in_flight(VID)
+    # Nur die Audiospur, und auch hier nur der YouTube-Extraktor
+    opts = ydl.params_seen[-1]
+    assert opts["format"].startswith("bestaudio") and opts["allowed_extractors"] == ["youtube"]
+
+
+def test_download_of_livestream_raises_live_stream_found(yp, ydl, audio_dir):
+    ydl.info = {"is_live": True}
+    with pytest.raises(yp.LiveStreamFound):
+        yp.download_audio_to_cache(VID)
+    assert issubclass(yp.LiveStreamFound, yp.DownloadRejected)
+    assert list(audio_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize("url", [
+    LIVE_URL,
+    "https://rr3---sn-abc.googlevideo.com/videoplayback/index.m3u8",
+    "https://manifest.googlevideo.com:443/x.m3u8",
+])
+def test_allowed_live_stream_urls(yp, url):
+    assert yp.is_allowed_live_stream_url(url)
+
+
+@pytest.mark.parametrize("url", [
+    "http://manifest.googlevideo.com/x.m3u8",            # kein TLS
+    "https://googlevideo.com/x.m3u8",                    # nur die nackte Domain
+    "https://.googlevideo.com/x.m3u8",
+    "https://evil.com/.googlevideo.com/x.m3u8",
+    "https://manifest.googlevideo.com.evil.com/x.m3u8",
+    "https://evilgooglevideo.com/x.m3u8",
+    "https://user@manifest.googlevideo.com/x.m3u8",
+    "https://manifest.googlevideo.com:8443/x.m3u8",
+    "file:///etc/passwd",
+    "https://manifest.googlevideo.com/x y.m3u8",
+    "", None, 42, "https://manifest.googlevideo.com/" + "a" * 9000,
+])
+def test_rejected_live_stream_urls(yp, url):
+    assert not yp.is_allowed_live_stream_url(url)
+
+
+@pytest.mark.parametrize("change", [
+    {"url": "https://evil.example/index.m3u8"},
+    {"protocol": "https"},
+    {"url": None},
+])
+def test_unsafe_live_stream_is_rejected(yp, qapp, ydl, audio_dir, change):
+    ydl.info = dict(LIVE_INFO, **change)
+    worker, got = _run_worker(yp, {"id": VID})
+    assert got["live"] == [] and got["error"] == ["Livestream-Adresse wird nicht akzeptiert"]
+    assert worker.error_transient is False
+
+
+def test_reconnect_to_an_ended_livestream_does_not_load_the_recording(yp, qapp, ydl, audio_dir):
+    ydl.info = {"id": VID, "duration": 3600, "is_live": False, "live_status": "was_live"}
+    worker, got = _run_worker(yp, {"id": VID}, live_only=True)
+    assert got["error"] == ["Livestream ist beendet"] and got["live"] == [] and got["ready"] == []
+    assert worker.error_transient is False
+    assert list(audio_dir.iterdir()) == []
+
+
+def test_live_stream_url_is_never_logged(yp, qapp, ydl, audio_dir, caplog):
+    """Die Adresse enthält IP-Adresse und Signatur des Nutzers."""
+    ydl.info = dict(LIVE_INFO)
+    with caplog.at_level(logging.DEBUG, logger="yplayer"):
+        _run_worker(yp, {"id": VID})
+    assert caplog.records
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SECRETSIG" not in text and "203.0.113.7" not in text and "googlevideo" not in text
 
 
 def test_prefetch_of_livestream_is_silent_and_leaves_nothing(yp, ydl, audio_dir):

@@ -628,9 +628,10 @@ class FakeDownload:
     """Download-Worker-Attrappe: startet nichts, merkt sich Start und Abbruch."""
     started = []
 
-    def __init__(self, track):
+    def __init__(self, track, live_only=False):
         self.track = track
-        self.ready, self.error, self.finished = MagicMock(), MagicMock(), MagicMock()
+        self.live_only = live_only
+        self.ready, self.live, self.error, self.finished = MagicMock(), MagicMock(), MagicMock(), MagicMock()
         self.cancelled = False
 
     def start(self):

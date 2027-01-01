@@ -1244,7 +1244,7 @@ def test_seek_slider_leaves_other_buttons_and_the_handle_to_qt(yp, qapp):
 
 @pytest.mark.parametrize("text, state", [
     ("BEREIT", "idle"), ("LÄDT CACHE...", "idle"), ("PAUSIERT", "idle"), ("ENDE", "idle"),
-    ("SPIELT", "playing"), ("SPIELT (NEU GESTARTET)", "playing"),
+    ("SPIELT", "playing"), ("SPIELT (NEU GESTARTET)", "playing"), ("LIVE", "playing"),
     ("NEUER VERSUCH 1/2: Zeitüberschreitung", "waiting"),
     ("WARTET: Laden fehlgeschlagen – neuer Versuch in 5 s", "waiting"),
     ("ANGEHALTEN: kein abspielbarer Titel in der Warteschlange", "error"),

@@ -6290,6 +6290,7 @@ class StatusLabel(ElidedLabel):
         ("WARTET", "waiting"),          # wartet auf die Verbindung
         ("NEUER VERSUCH", "waiting"),   # derselbe Titel wird gleich noch einmal geladen
         ("SPIELT", "playing"),          # auch "SPIELT (NEU GESTARTET)"
+        ("LIVE", "playing"),            # ein Livestream läuft
     )
 
     @classmethod
@@ -8578,13 +8579,25 @@ class DownloadRejected(Exception):
     """Der Titel wird bewusst nicht geladen (Livestream, zu lang, zu groß)."""
 
 
+class LiveStreamFound(DownloadRejected):
+    """Der Titel ist ein laufender Livestream: nicht herunterladen, sondern direkt streamen."""
+
+
+# Livestreams werden nie heruntergeladen (sie enden nicht), sondern direkt abgespielt: der
+# Player bekommt die HLS-Adresse der reinen Audiospur. Angenommen wird nur HTTPS zu YouTubes
+# Medienservern; FFmpeg lädt die Segmente, auf die diese Wiedergabeliste verweist.
+LIVE_REJECT_REASON = "Livestreams können nicht abgespielt werden"
+LIVE_STREAM_HOST_SUFFIX = ".googlevideo.com"
+LIVE_STREAM_PROTOCOLS = frozenset({"m3u8", "m3u8_native"})
+
+
 def audio_reject_reason(info):
     """Grund (deutsch), warum ein Titel nicht geladen wird; None, wenn er in Ordnung ist."""
     if not isinstance(info, dict):
         return None
     live_status = info.get("live_status")
     if info.get("is_live") or live_status == "is_live":
-        return "Livestreams können nicht abgespielt werden"
+        return LIVE_REJECT_REASON
     if live_status == "is_upcoming":
         return "Dieser Stream hat noch nicht begonnen"
     duration = info.get("duration")
@@ -8847,7 +8860,7 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
         # download() kehrt normal zurück und es existiert schlicht keine Datei.
         if rejected:
             _remove_partial_audio(track_id)
-            raise DownloadRejected(rejected[0])
+            raise (LiveStreamFound if rejected[0] == LIVE_REJECT_REASON else DownloadRejected)(rejected[0])
         # yt-dlp benennt erst nach vollständigem Download von ".part" um,
         # daher gilt hier auch eine sehr kleine Datei als vollständig.
         path = get_cached_audio_path(track_id, min_size=1)
@@ -8878,6 +8891,58 @@ def download_audio_to_cache(track_id, is_cancelled=None, wait_for_inflight=True)
             _INFLIGHT_DOWNLOADS.pop(track_id, None)
             _DOWNLOAD_ACTIVITY.pop(track_id, None)
         done_event.set()
+
+
+def is_allowed_live_stream_url(url):
+    """True nur für https-Adressen auf YouTubes Medienservern (*.googlevideo.com, Standardport)."""
+    if not isinstance(url, str) or not url or len(url) > 8192 or any(c.isspace() for c in url):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    return (parts.scheme == "https" and port in (None, 443) and parts.username is None
+            and parts.password is None and host.endswith(LIVE_STREAM_HOST_SUFFIX)
+            and len(host) > len(LIVE_STREAM_HOST_SUFFIX))
+
+
+def resolve_live_stream_url(track_id, is_cancelled=None):
+    """HLS-Adresse der Audiospur eines laufenden Livestreams; None, wenn der Titel (nicht mehr) live ist.
+
+    Die Adresse enthält die IP-Adresse des Nutzers und eine Signatur: sie wird nie protokolliert.
+    """
+    if not is_valid_track_id(track_id):
+        raise ValueError("Ungültige Titel-ID")
+    if is_cancelled and is_cancelled():
+        raise DownloadCancelled()
+    _note_download_activity(track_id)
+    ydl_opts = {
+        # Reine Audiospur (YouTube: 233/234); sonst die kleinste Variante mit Ton
+        "format": "bestaudio/worst[acodec!=none]",
+        "allowed_extractors": list(YTDLP_EXTRACTORS_VIDEO),
+        **ytdlp_helper_options(),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "socket_timeout": 15,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"https://www.youtube.com/watch?v={track_id}", download=False)
+    if is_cancelled and is_cancelled():
+        raise DownloadCancelled()
+    if not isinstance(info, dict):
+        return None
+    if not (info.get("is_live") or info.get("live_status") == "is_live"):
+        return None
+    url = info.get("url")
+    if info.get("protocol") not in LIVE_STREAM_PROTOCOLS or not is_allowed_live_stream_url(url):
+        log.warning("Livestream-Adresse abgelehnt: id=%s (Protokoll %s)", track_id,
+                    _short_error(info.get("protocol"), limit=20))
+        raise DownloadRejected("Livestream-Adresse wird nicht akzeptiert")
+    log.info("Livestream gefunden: id=%s (Format %s)", track_id, _short_error(info.get("format_id"), limit=20))
+    return url
 
 
 def _prune_cache_dir(directory, max_bytes, is_protected=None):
@@ -8958,11 +9023,15 @@ def prune_thumb_cache(max_bytes=None):
 
 class AudioDownloadWorker(QThread):
     ready = pyqtSignal(dict, str)
+    # Laufender Livestream: (Titel, HLS-Adresse) - wird gestreamt statt heruntergeladen
+    live = pyqtSignal(dict, str)
     error = pyqtSignal(str)
 
-    def __init__(self, track):
+    def __init__(self, track, live_only=False):
         super().__init__()
         self.track = track
+        # Neu verbinden mit einem Livestream: ist er nicht mehr live, nicht die Aufzeichnung laden
+        self.live_only = bool(live_only)
         self._cancel_event = threading.Event()
         # Gilt für das zuletzt gesendete "error": lohnt ein erneuter Versuch?
         self.error_transient = False
@@ -8974,6 +9043,17 @@ class AudioDownloadWorker(QThread):
     def is_cancelled(self):
         return self._cancel_event.is_set()
 
+    def _emit_live(self, track_id):
+        """Sucht die Stream-Adresse; ein beendeter Livestream ist ein endgültiger Fehler."""
+        url = resolve_live_stream_url(track_id, self.is_cancelled)
+        if self.is_cancelled():
+            return
+        if url:
+            self.live.emit(self.track, url)
+        else:
+            self.error_transient = False
+            self.error.emit("Livestream ist beendet")
+
     def run(self):
         track_id = self.track.get("id")
         if not is_valid_track_id(track_id):
@@ -8981,7 +9061,14 @@ class AudioDownloadWorker(QThread):
             return
 
         try:
-            path = download_audio_to_cache(track_id, self.is_cancelled)
+            if self.live_only:
+                self._emit_live(track_id)
+                return
+            try:
+                path = download_audio_to_cache(track_id, self.is_cancelled)
+            except LiveStreamFound:
+                self._emit_live(track_id)
+                return
         except DownloadCancelled:
             return
         except Exception as e:
@@ -14217,14 +14304,19 @@ class YPlayerWindow(QMainWindow):
         # Discord soll nicht weiter den vorherigen Titel als "läuft" anzeigen
         self._guarded(self.update_discord_status, is_playing=False)
 
-        log.info("Titel wird geladen: id=%s", log_id(track_id))
-        worker = AudioDownloadWorker(track)
+        # Neuer Versuch mit einem Livestream, der schon lief: neu verbinden (nie die Aufzeichnung laden)
+        live_only = automatic == "retry" and track_id == getattr(self, "_live_track_id", None)
+        if track_id != getattr(self, "_live_track_id", None):
+            self._live_track_id = None
+        log.info("Titel wird geladen: id=%s%s", log_id(track_id), " (Livestream neu verbinden)" if live_only else "")
+        worker = AudioDownloadWorker(track, live_only=live_only)
         # Die Signale tragen eine beim Verbinden festgelegte Nummer. self.sender() taugt
         # nicht zur Zuordnung: es ist None, sobald der Worker bereits zerstört wurde.
         token = self._download_seq = getattr(self, "_download_seq", 0) + 1
         # Gebundene Methoden statt Lambdas/partial (siehe _start_worker): die Zuordnung
         # zur Download-Nummer erfolgt über self.sender().
         worker.ready.connect(self._on_download_ready_signal)
+        worker.live.connect(self._on_download_live_signal)
         worker.error.connect(self._on_download_error_signal)
         worker.finished.connect(self._on_download_finished_signal)
         self._download_refs[token] = worker
@@ -14273,6 +14365,7 @@ class YPlayerWindow(QMainWindow):
     def _stop_player(self):
         self._playback_expected = False
         self._current_audio_path = None
+        self._current_live_url = None
         # Ein "Titelende", das der Player während des eigenen Stoppens meldet, ist keins
         self._ignore_media_end = True
         try:
@@ -14305,6 +14398,9 @@ class YPlayerWindow(QMainWindow):
     def _on_download_ready_signal(self, track, local_audio_path):
         self._on_download_ready(self._download_signal_token(), track, local_audio_path)
 
+    def _on_download_live_signal(self, track, stream_url):
+        self._on_download_live(self._download_signal_token(), track, stream_url)
+
     def _on_download_error_signal(self, err):
         self._on_download_error(self._download_signal_token(), err)
 
@@ -14321,6 +14417,13 @@ class YPlayerWindow(QMainWindow):
         # ein sofortiger neuer Versuch ihn nicht für einen laufenden Download hält.
         self._retire_download_worker()
         self.on_audio_ready(track, local_audio_path)
+
+    def _on_download_live(self, token, track, stream_url):
+        if not self._is_current_download(token):
+            log.debug("Veraltete Livestream-Adresse verworfen: id=%s", log_id(track.get("id")))
+            return
+        self._retire_download_worker()
+        self.on_live_ready(track, stream_url)
 
     def _on_download_error(self, token, err):
         if not self._is_current_download(token):
@@ -14464,6 +14567,59 @@ class YPlayerWindow(QMainWindow):
             return
         self._play_automatically(self.play_next)
 
+    def _is_live_playback(self):
+        return bool(getattr(self, "_current_live_url", None))
+
+    def on_live_ready(self, track, stream_url):
+        """Laufender Livestream: direkt streamen (kein Cache, kein Spulen, kein Vorladen des Titels)."""
+        current = self._current_track()
+        if self._is_closing() or current is None or current.get("id") != track.get("id"):
+            return
+        if not is_allowed_live_stream_url(stream_url):
+            self._handle_track_failure("Livestream-Adresse wird nicht akzeptiert")
+            return
+        track_id = track.get("id")
+        log.info("Livestream gestartet: id=%s", log_id(track_id))
+        generation = getattr(self, "_play_generation", 0)
+        self._current_audio_path = None
+        self._current_live_url = stream_url
+        self._live_track_id = track_id
+        self._ignore_media_end = True
+        try:
+            self._player_do("setSource", QUrl(stream_url))
+        finally:
+            self._ignore_media_end = False
+        if getattr(self, "_failed_generation", None) == generation or generation != getattr(self, "_play_generation", 0):
+            return
+        self._guarded(self.lbl_stream_status.setText, "LIVE")
+        self._guarded(self.lbl_total.setText, "LIVE")
+        self._playback_expected = True
+        self._stall_ticks = 0
+        self._stall_recoveries = 0
+        self._player_do("play")
+        self._guarded(self._set_play_icon, True)
+        try:
+            self.prefetch_next_track()
+        except Exception as e:
+            log.warning("prefetch_next_track fehlgeschlagen: %s", log_exc(e))
+        self._guarded(self.update_discord_status, is_playing=True)
+
+    def _live_interrupted(self, reason):
+        """Ein laufender Livestream bricht ab: neu verbinden (über die üblichen Wiederholversuche).
+
+        Lief er in dieser Sitzung noch nie (z.B. eine Qt-Version ohne Netzwerk-Streaming), wäre ein
+        neuer Versuch zwecklos: dann gleich endgültig scheitern statt in einer Schleife zu hängen.
+        """
+        track_id = (self._current_track() or {}).get("id")
+        # Erst wenn die Position lief, gilt der Stream als angelaufen (siehe on_position_changed)
+        started = track_id is not None and getattr(self, "_live_started_id", None) == track_id
+        log.warning("Livestream unterbrochen: id=%s: %s (%s)", log_id(track_id), reason, "neu verbinden" if started else "lief noch nie an")
+        self._stop_player()
+        if started:
+            self._handle_track_failure(f"Livestream unterbrochen: {reason}", transient=True)
+        else:
+            self._handle_track_failure("Livestream kann nicht abgespielt werden")
+
     def on_audio_ready(self, track, local_audio_path):
         current = self._current_track()
         if self._is_closing() or current is None or current.get("id") != track.get("id"):
@@ -14480,6 +14636,7 @@ class YPlayerWindow(QMainWindow):
                  os.path.splitext(local_audio_path)[1].lstrip(".") or "?")
         self._guarded(self.lbl_stream_status.setText, "SPIELT")
         generation = getattr(self, "_play_generation", 0)
+        self._current_live_url = None
         self._current_audio_path = local_audio_path
         # Meldet der Player beim Wechsel der Quelle noch ein "Titelende" des alten Titels, zählt es nicht
         self._ignore_media_end = True
@@ -14625,6 +14782,13 @@ class YPlayerWindow(QMainWindow):
             # Noch nichts geladen (oder Ladefehler): aktuellen bzw. ersten Titel starten
             if self.queue:
                 self.play_index(self.current_index if self._current_track() is not None else 0)
+        elif self._is_live_playback() and self._current_track() is not None:
+            # Livestream nach einer Pause: zurück zum aktuellen Stand (wie Radio) mit frischer
+            # Adresse - die alte läuft ab, und die gepufferten Segmente sind längst veraltet
+            log.debug("Livestream fortgesetzt (Nutzer): neu verbinden")
+            self._stop_player()
+            self._track_attempts = 0
+            self._play_automatically(self.play_index, self.current_index, kind="retry")
         else:
             self._playback_expected = True
             self._stall_ticks = 0
@@ -14665,7 +14829,7 @@ class YPlayerWindow(QMainWindow):
         if not self.queue:
             return
 
-        if self.player.position() > 3000:
+        if self.player.position() > 3000 and not self._is_live_playback():
             self._seek_to(0)
             if (self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState
                     and not self.player.source().isEmpty() and self._current_track() is not None):
@@ -14699,6 +14863,11 @@ class YPlayerWindow(QMainWindow):
             self._consecutive_failures = 0
             self._network_failures = 0
             self._network_wait_step = 0
+        elif status in (QMediaPlayer.MediaStatus.InvalidMedia, QMediaPlayer.MediaStatus.EndOfMedia) \
+                and self._is_live_playback() and not getattr(self, "_ignore_media_end", False):
+            # Ein Livestream hat kein Titelende: abgerissen oder beendet - neu verbinden klärt das
+            self._live_interrupted("Stream beendet" if status == QMediaPlayer.MediaStatus.EndOfMedia
+                                   else "Stream nicht lesbar")
         elif status == QMediaPlayer.MediaStatus.InvalidMedia:
             if self._current_track() is not None and not self.player.source().isEmpty():
                 path = getattr(self, "_current_audio_path", None)
@@ -14758,6 +14927,11 @@ class YPlayerWindow(QMainWindow):
                     log_id((self._current_track() or {}).get("id")),
                     getattr(self.player.playbackState(), "name", "?"),
                     getattr(self.player.mediaStatus(), "name", "?"), self.player.position())
+        if self._is_live_playback() and getattr(self, "_playback_expected", False):
+            # Livestream: nicht auf den Wächter warten (ein Netzwerkfehler lässt den Zustand
+            # bei manchen Qt-Versionen auf "spielt" stehen, ohne dass sich etwas bewegt)
+            self._live_interrupted("Player-Fehler")
+            return
         if getattr(self, "_playback_expected", False):
             generation = getattr(self, "_play_generation", 0)
             QTimer.singleShot(PLAYER_ERROR_GRACE_MS, lambda: self._after_player_error(generation))
@@ -14830,6 +15004,10 @@ class YPlayerWindow(QMainWindow):
                     "(Eingriff %d)", log_id((self._current_track() or {}).get("id")),
                     getattr(state, "name", state), getattr(self.player.mediaStatus(), "name", "?"),
                     getattr(self.player.error(), "name", "?"), position, duration, recoveries)
+        if self._is_live_playback():
+            # Livestream: kein Titelende und keine Datei zum Neuladen - neu verbinden
+            self._live_interrupted("Wiedergabe kommt nicht voran")
+            return
         # Ohne Fehler gestoppt = der Titel ist durch; nach einem Fehler dagegen erst neu laden
         stopped = state != QMediaPlayer.PlaybackState.PlayingState and not after_error
         at_end = duration > 0 and position >= duration - 1500
@@ -14938,6 +15116,14 @@ class YPlayerWindow(QMainWindow):
         return format_duration(pos_ms / 1000.0)
 
     def on_position_changed(self, pos_ms):
+        if pos_ms > 0 and self._is_live_playback():
+            track_id = (self._current_track() or {}).get("id")
+            if track_id is not None and getattr(self, "_live_started_id", None) != track_id:
+                # Der Stream läuft: spätere Abbrüche sind Netzwerk (neu verbinden), und jeder
+                # Abbruch bekommt wieder alle Wiederholversuche
+                self._live_started_id = track_id
+                self._track_attempts = 0
+                log.info("Livestream läuft: id=%s", log_id(track_id))
         if not self.is_seeking:
             dur_ms = self.player.duration()
             if dur_ms > 0:
@@ -14949,7 +15135,7 @@ class YPlayerWindow(QMainWindow):
             self.lbl_elapsed.setText(self._format_elapsed(pos_ms))
 
     def on_duration_changed(self, dur_ms):
-        self.lbl_total.setText(format_duration(dur_ms / 1000.0))
+        self.lbl_total.setText("LIVE" if self._is_live_playback() else format_duration(dur_ms / 1000.0))
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._guarded(self.update_discord_status, is_playing=True)
 
