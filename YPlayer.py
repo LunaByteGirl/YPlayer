@@ -20,7 +20,7 @@ import os
 
 # Einzige Quelle der Versionsnummer: Release-Workflow, Installer und AppImage lesen
 # sie über `YPlayer.py --version`. Vor einem Release hier anheben, dann `vX.Y.Z` taggen.
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 # Zu alte Interpreter früh und verständlich abweisen - vor dem Venv-Wechsel und vor
 # allen Drittanbieter-Importen. Bewusst ohne f-String: die Zeile muss auch auf sehr
